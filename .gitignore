@@ -1,0 +1,57 @@
+# ─── Environment & Secrets ────────────────────────────────────────────────────
+.env
+.env.*
+.env.local
+!.env.example
+
+# ─── Python / FastAPI / Bot ───────────────────────────────────────────────────
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ─── Node / Frontend (Vite & Next.js) ─────────────────────────────────────────
+node_modules/
+.next/
+out/
+dist/
+dist-ssr/
+.vercel/
+*.tsbuildinfo
+
+# ─── Android / Gradle ─────────────────────────────────────────────────────────
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# ─── Databases, Runtime Logs, Uploads & Local State ───────────────────────────
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+*.log
+bcast_log.txt
+admin_config.json
+ride_sharing_osrm/uploads/*
+!ride_sharing_osrm/uploads/.gitkeep
+
+# ─── Large Map / OSRM Routing Binaries ────────────────────────────────────────
+*.osm.pbf
+*.osrm
+*.osrm.*
+
+# ─── OS / Editor Files ────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
