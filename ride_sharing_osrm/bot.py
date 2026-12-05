@@ -21,10 +21,27 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+def _resolve_backend_url() -> str:
+    raw = (
+        os.getenv("BACKEND_URL", "").strip()
+        or os.getenv("WEBHOOK_BASE_URL", "").strip()
+        or os.getenv("PUBLIC_BASE_URL", "").strip()
+        or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    )
+    if raw:
+        return raw.rstrip("/")
+    port = os.getenv("PORT", "8000").strip() or "8000"
+    return f"http://127.0.0.1:{port}"
+
+
+def _resolve_web_app_url() -> str:
+    return os.getenv("WEB_APP_URL", "").strip() or "https://vfi-rides-map.vercel.app"
+
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").strip().rstrip("/")
-WEB_APP_URL = os.getenv("WEB_APP_URL", "https://vfi-rides-map.vercel.app").strip()
-GEOCODER_URL = os.getenv("GEOCODER_URL", "https://photon.komoot.io").strip().rstrip("/")
+BACKEND_URL = _resolve_backend_url()
+WEB_APP_URL = _resolve_web_app_url()
+GEOCODER_URL = (os.getenv("GEOCODER_URL", "").strip() or "https://photon.komoot.io").rstrip("/")
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
 ADMIN_TELEGRAM_CHAT_ID = os.getenv("ADMIN_TELEGRAM_CHAT_ID", "").strip()
 
@@ -39,6 +56,14 @@ async def get_session() -> aiohttp.ClientSession:
     if _http_session is None or _http_session.closed:
         _http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12))
     return _http_session
+
+
+async def close_http_session() -> None:
+    """Cleanly closes the shared aiohttp ClientSession if open."""
+    global _http_session
+    if _http_session is not None and not _http_session.closed:
+        await _http_session.close()
+    _http_session = None
 
 
 # In-memory language cache per user_id ("si", "en", "ta")
@@ -1065,15 +1090,17 @@ async def cmd_show_admin(message: types.Message):
 
 
 async def main():
-    if not TOKEN:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", TOKEN).strip()
+    if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable is required to start bot.py")
-    bot_instance = Bot(token=TOKEN)
-    print("My Rider Telegram Bot Started...")
+    bot_instance = Bot(token=token)
+    await bot_instance.delete_webhook(drop_pending_updates=False)
+    print("My Rider Telegram Bot Started (polling mode)...")
     try:
         await dp.start_polling(bot_instance)
     finally:
-        if _http_session and not _http_session.closed:
-            await _http_session.close()
+        await close_http_session()
+        await bot_instance.session.close()
 
 
 if __name__ == "__main__":

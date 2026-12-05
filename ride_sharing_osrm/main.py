@@ -12,12 +12,15 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
 import bcrypt
 import requests
+from aiogram import Bot as TelegramBot
+from aiogram.types import Update as TelegramUpdate
 from dotenv import load_dotenv
 from fastapi import (
     BackgroundTasks,
@@ -34,7 +37,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -49,6 +52,7 @@ load_dotenv()
 import database  # noqa: E402
 import models  # noqa: E402
 import schemas  # noqa: E402
+from bot import close_http_session as close_bot_http_session, dp as telegram_dp  # noqa: E402
 from database import engine, get_db  # noqa: E402
 
 logger = logging.getLogger("my_rider")
@@ -58,6 +62,10 @@ ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
 IS_PRODUCTION = ENVIRONMENT == "production" or bool(os.getenv("RENDER"))
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_BOT_TOKEN = BOT_TOKEN
+WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip()
+TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+_INITIAL_WEBHOOK_ENV = (TELEGRAM_BOT_TOKEN, WEBHOOK_BASE_URL, TELEGRAM_WEBHOOK_SECRET)
 SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
 if not SECRET_KEY:
     if IS_PRODUCTION:
@@ -93,7 +101,68 @@ _last_live_coords: dict[int, tuple[float, float]] = {}
 # Create all tables in the database
 models.Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="My Rider API (OSRM + FastAPI + SQLAlchemy)")
+
+def _get_telegram_webhook_settings() -> tuple[str, str, str]:
+    if TELEGRAM_BOT_TOKEN != _INITIAL_WEBHOOK_ENV[0]:
+        token = TELEGRAM_BOT_TOKEN
+    elif BOT_TOKEN != _INITIAL_WEBHOOK_ENV[0]:
+        token = BOT_TOKEN
+    else:
+        token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+
+    base_url = (
+        WEBHOOK_BASE_URL
+        if WEBHOOK_BASE_URL != _INITIAL_WEBHOOK_ENV[1]
+        else os.getenv("WEBHOOK_BASE_URL", "")
+    )
+    secret = (
+        TELEGRAM_WEBHOOK_SECRET
+        if TELEGRAM_WEBHOOK_SECRET != _INITIAL_WEBHOOK_ENV[2]
+        else os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+    )
+    return token.strip(), base_url.strip().rstrip("/"), secret.strip()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    token, webhook_base_url, webhook_secret = _get_telegram_webhook_settings()
+    bot_instance: Optional[TelegramBot] = None
+
+    if token and webhook_base_url:
+        webhook_url = f"{webhook_base_url.rstrip('/')}/telegram/webhook"
+        try:
+            bot_instance = TelegramBot(token=token)
+            await bot_instance.set_webhook(
+                url=webhook_url,
+                secret_token=webhook_secret or None,
+                drop_pending_updates=False,
+            )
+            app.state.telegram_bot = bot_instance
+            logger.info("Telegram webhook registered at %s", webhook_url)
+        except Exception:
+            logger.exception("Failed to initialize Telegram webhook")
+            if bot_instance is not None:
+                await bot_instance.session.close()
+                bot_instance = None
+            app.state.telegram_bot = None
+    else:
+        app.state.telegram_bot = None
+        logger.info("Telegram webhook disabled (TELEGRAM_BOT_TOKEN or WEBHOOK_BASE_URL not configured).")
+
+    try:
+        yield
+    finally:
+        # Intentionally do NOT call delete_webhook() on shutdown so Render free-tier
+        # spin-downs still wake up when Telegram sends incoming updates.
+        active_bot: Optional[TelegramBot] = getattr(app.state, "telegram_bot", None) or bot_instance
+        app.state.telegram_bot = None
+        if active_bot is not None:
+            await active_bot.session.close()
+        await close_bot_http_session()
+
+
+app = FastAPI(title="My Rider API (OSRM + FastAPI + SQLAlchemy)", lifespan=lifespan)
+app.state.telegram_bot = None
 
 # ─── Rate Limiter Middleware ───────────────────────────────────────────────────
 request_counts: dict[str, list[float]] = {}
@@ -398,6 +467,38 @@ def read_root():
 @app.get("/health")
 def health_check():
     return {"status": "healthy"}
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    token, webhook_base_url, webhook_secret = _get_telegram_webhook_settings()
+    bot_instance: Optional[TelegramBot] = getattr(request.app.state, "telegram_bot", None)
+    if not token or not webhook_base_url or bot_instance is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Telegram webhook is not configured. Set TELEGRAM_BOT_TOKEN and WEBHOOK_BASE_URL.",
+        )
+
+    if webhook_secret:
+        supplied_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token") or ""
+        if not hmac.compare_digest(
+            supplied_secret.encode("utf-8"),
+            webhook_secret.encode("utf-8"),
+        ):
+            raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret token")
+
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    try:
+        update = TelegramUpdate.model_validate(payload, context={"bot": bot_instance})
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    await telegram_dp.feed_update(bot_instance, update)
+    return {"ok": True}
 
 
 @app.post("/admin/login")

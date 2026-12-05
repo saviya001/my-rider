@@ -24,6 +24,8 @@ def backend(monkeypatch, tmp_path):
     monkeypatch.setenv("ADMIN_API_KEY", "test-admin-api-key")
     monkeypatch.setenv("WS_AUTH_TOKEN", "test-ws-shared-token")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "0000000000:TEST_PLACEHOLDER_TOKEN")
+    monkeypatch.delenv("WEBHOOK_BASE_URL", raising=False)
+    monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
     monkeypatch.setenv("CORS_ORIGINS", "https://admin.example.com,https://map.example.com")
 
     database = importlib.import_module("database")
@@ -404,3 +406,170 @@ def test_pydantic_rejects_invalid_coordinates_and_ratings(backend):
         api.schemas.DriverLocationUpdate(driver_id="driver-test", lat=195.0, lon=79.9)
     with pytest.raises(ValidationError):
         api.schemas.RateRideReq(ride_id=1, rating=9)
+
+
+# ─── Telegram Webhook & Bot Integration Tests ──────────────────────────────────
+def test_bot_module_import_and_close_http_session_are_safe(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    bot_mod = importlib.import_module("bot")
+
+    assert bot_mod.dp is not None
+    assert callable(bot_mod.cmd_start)
+    assert callable(bot_mod.close_http_session)
+
+    monkeypatch.setenv("BACKEND_URL", "https://my-rider-1g4b.onrender.com/")
+    monkeypatch.setenv("WEB_APP_URL", "https://miniapp.example.com")
+    assert bot_mod._resolve_backend_url() == "https://my-rider-1g4b.onrender.com"
+    assert bot_mod._resolve_web_app_url() == "https://miniapp.example.com"
+
+    monkeypatch.delenv("BACKEND_URL", raising=False)
+    monkeypatch.setenv("WEBHOOK_BASE_URL", "https://webhook-fallback.onrender.com/")
+    assert bot_mod._resolve_backend_url() == "https://webhook-fallback.onrender.com"
+
+    async def exercise_session():
+        session = await bot_mod.get_session()
+        assert not session.closed
+        await bot_mod.close_http_session()
+        assert session.closed
+        assert bot_mod._http_session is None
+
+    asyncio.run(exercise_session())
+
+
+def test_webhook_returns_503_when_missing_token_or_base_url(backend, monkeypatch):
+    api, _, _ = backend
+    sample_update = {
+        "update_id": 1001,
+        "message": {
+            "message_id": 1,
+            "date": 1700000000,
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42, "is_bot": False, "first_name": "Nimal"},
+            "text": "/start",
+        },
+    }
+
+    async def verify_unconfigured():
+        # Missing WEBHOOK_BASE_URL
+        monkeypatch.delenv("WEBHOOK_BASE_URL", raising=False)
+        async with api.lifespan(api.app):
+            assert api.app.state.telegram_bot is None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api.app),
+                base_url="http://testserver",
+            ) as client:
+                resp = await client.post("/telegram/webhook", json=sample_update)
+                assert resp.status_code == 503
+
+        # Missing TELEGRAM_BOT_TOKEN
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        monkeypatch.setenv("WEBHOOK_BASE_URL", "https://my-rider-1g4b.onrender.com")
+        async with api.lifespan(api.app):
+            assert api.app.state.telegram_bot is None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api.app),
+                base_url="http://testserver",
+            ) as client:
+                resp = await client.post("/telegram/webhook", json=sample_update)
+                assert resp.status_code == 503
+
+    asyncio.run(verify_unconfigured())
+
+
+def test_webhook_lifespan_sets_webhook_keeps_on_shutdown_and_closes_sessions(backend, monkeypatch):
+    api, _, _ = backend
+    bot_mod = importlib.import_module("bot")
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11")
+    monkeypatch.setenv("WEBHOOK_BASE_URL", "https://my-rider-1g4b.onrender.com/")
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "render-webhook-secret")
+
+    set_webhook_mock = AsyncMock(return_value=True)
+    delete_webhook_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(api.TelegramBot, "set_webhook", set_webhook_mock)
+    monkeypatch.setattr(api.TelegramBot, "delete_webhook", delete_webhook_mock)
+
+    async def verify_lifecycle():
+        http_session = await bot_mod.get_session()
+        assert not http_session.closed
+
+        async with api.lifespan(api.app):
+            active_bot = api.app.state.telegram_bot
+            assert active_bot is not None
+            set_webhook_mock.assert_awaited_once_with(
+                url="https://my-rider-1g4b.onrender.com/telegram/webhook",
+                secret_token="render-webhook-secret",
+                drop_pending_updates=False,
+            )
+            session_close_spy = AsyncMock(wraps=active_bot.session.close)
+            monkeypatch.setattr(active_bot.session, "close", session_close_spy)
+
+        delete_webhook_mock.assert_not_awaited()
+        session_close_spy.assert_awaited_once()
+        assert http_session.closed
+        assert bot_mod._http_session is None
+        assert api.app.state.telegram_bot is None
+
+    asyncio.run(verify_lifecycle())
+
+
+def test_webhook_endpoint_verifies_secret_and_feeds_aiogram_dispatcher(backend, monkeypatch):
+    api, _, _ = backend
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11")
+    monkeypatch.setenv("WEBHOOK_BASE_URL", "https://my-rider-1g4b.onrender.com")
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "expected-secret-123")
+
+    monkeypatch.setattr(api.TelegramBot, "set_webhook", AsyncMock(return_value=True))
+    feed_update_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(api.telegram_dp, "feed_update", feed_update_mock)
+
+    update_payload = {
+        "update_id": 9001,
+        "message": {
+            "message_id": 77,
+            "date": 1700000123,
+            "chat": {"id": 555001, "type": "private"},
+            "from": {"id": 555001, "is_bot": False, "first_name": "Savindu"},
+            "text": "/start",
+        },
+    }
+
+    async def verify_webhook_requests():
+        async with api.lifespan(api.app):
+            bot_instance = api.app.state.telegram_bot
+            assert bot_instance is not None
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api.app),
+                base_url="http://testserver",
+            ) as client:
+                # 1. Missing secret header -> 403
+                no_hdr = await client.post("/telegram/webhook", json=update_payload)
+                assert no_hdr.status_code == 403
+                feed_update_mock.assert_not_awaited()
+
+                # 2. Mismatched secret header -> 403
+                bad_hdr = await client.post(
+                    "/telegram/webhook",
+                    json=update_payload,
+                    headers={"X-Telegram-Bot-Api-Secret-Token": "wrong-secret"},
+                )
+                assert bad_hdr.status_code == 403
+                feed_update_mock.assert_not_awaited()
+
+                # 3. Valid secret header -> 200 {"ok": True} & dp.feed_update(bot, update)
+                ok_resp = await client.post(
+                    "/telegram/webhook",
+                    json=update_payload,
+                    headers={"X-Telegram-Bot-Api-Secret-Token": "expected-secret-123"},
+                )
+                assert ok_resp.status_code == 200
+                assert ok_resp.json() == {"ok": True}
+                feed_update_mock.assert_awaited_once()
+                fed_bot, fed_update = feed_update_mock.await_args.args
+                assert fed_bot is bot_instance
+                assert fed_update.update_id == 9001
+                assert fed_update.message.text == "/start"
+                assert fed_update.message.bot is bot_instance
+
+    asyncio.run(verify_webhook_requests())

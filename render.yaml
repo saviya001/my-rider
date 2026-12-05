@@ -19,6 +19,16 @@ services:
         generateValue: true
       - key: TELEGRAM_BOT_TOKEN
         sync: false
+      - key: WEBHOOK_BASE_URL
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
+      - key: BACKEND_URL
+        sync: false
+      - key: WEB_APP_URL
+        sync: false
+      - key: ADMIN_TELEGRAM_CHAT_ID
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: PUBLIC_BASE_URL
@@ -27,21 +37,3 @@ services:
         sync: false
       - key: OSRM_BASE_URL
         value: https://router.project-osrm.org
-
-  - type: worker
-    name: my-rider-bot
-    runtime: python
-    rootDir: ride_sharing_osrm
-    buildCommand: pip install -r requirements.txt
-    startCommand: python bot.py
-    envVars:
-      - key: TELEGRAM_BOT_TOKEN
-        sync: false
-      - key: BACKEND_URL
-        sync: false
-      - key: WEB_APP_URL
-        sync: false
-      - key: ADMIN_API_KEY
-        sync: false
-      - key: ADMIN_TELEGRAM_CHAT_ID
-        sync: false
